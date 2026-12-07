@@ -246,6 +246,7 @@ $Xaml = @'
         </StackPanel>
 
         <StackPanel Name="RestorePanel" Grid.Row="3" Visibility="Collapsed">
+            <CheckBox Name="ChkOverrideSettings" Content="Override existing settings (clean replace)" IsChecked="False" Style="{StaticResource FluentToggle}" Margin="0,0,0,8" ToolTip="Off: Merge backup settings with existing registry values.&#x0a;On: Clear existing mod registry keys before importing."/>
             <Button Name="BtnConfirmRestore" Content="Confirm and Install Selected" FontWeight="SemiBold" Background="{DynamicResource AccentBrush}" Foreground="{DynamicResource BgBrush}"/>
             <Button Name="BtnCancelRestore" Content="Cancel (Return to Backup Mode)"/>
         </StackPanel>
@@ -284,6 +285,7 @@ $LogoImage = $Window.FindName("LogoImage")
 $ModListPanel = $Window.FindName("ModListPanel")
 $ModListBorder = $Window.FindName("ModListBorder")
 $ChkSelectAll = $Window.FindName("ChkSelectAll")
+$ChkOverrideSettings = $Window.FindName("ChkOverrideSettings")
 $BtnBackup = $Window.FindName("BtnBackup")
 $BtnSelectZip = $Window.FindName("BtnSelectZip")
 $BtnConfirmRestore = $Window.FindName("BtnConfirmRestore")
@@ -619,8 +621,28 @@ if ($BtnConfirmRestore) {
         try {
             Stop-Service -Name "WindhawkService" -Force -ErrorAction SilentlyContinue
 
+            $overrideSettings = ($ChkOverrideSettings -and $ChkOverrideSettings.IsChecked -eq $true)
+            $existingModBinaries = @{}
+            foreach ($mod in $selectedMods) {
+                $modRegPath = "HKLM:\SOFTWARE\Windhawk\Engine\Mods\$mod"
+                if (Test-Path -LiteralPath $modRegPath) {
+                    $props = Get-ItemProperty -LiteralPath $modRegPath -ErrorAction SilentlyContinue
+                    if ($props.LibraryFileName) {
+                        $existingDll = Get-ChildItem -Path "$whProgramData\Engine\Mods" -Recurse -Filter $props.LibraryFileName -ErrorAction SilentlyContinue | Select-Object -First 1
+                        if ($existingDll) {
+                            $existingModBinaries[$mod] = @{
+                                LibraryFileName = $props.LibraryFileName
+                                Version         = $props.Version
+                                Architecture    = $props.Architecture
+                                Include         = $props.Include
+                                Exclude         = $props.Exclude
+                            }
+                        }
+                    }
+                }
+            }
+
             if (Test-Path "$restoreTempDir\windhawk_reg.reg") {
-                # 1. SMART REGISTRY RESTORE: Filter the registry file to strictly import only the chosen mods
                 $regLines = [System.IO.File]::ReadAllLines("$restoreTempDir\windhawk_reg.reg")
                 $filteredLines = New-Object System.Collections.Generic.List[string]
                 $keepCurrentKey = $true
@@ -628,7 +650,6 @@ if ($BtnConfirmRestore) {
                 foreach ($line in $regLines) {
                     if ($line -match '^\[(.+)\]$') {
                         $keyPath = $Matches[1]
-                        # If we are inside a mod folder under Mods or ModsWritable
                         if ($keyPath -match 'SOFTWARE\\Windhawk\\Engine\\(?:Mods|ModsWritable)\\([^\\]+)') {
                             $modName = $Matches[1]
                             if ($selectedMods -contains $modName) {
@@ -637,7 +658,6 @@ if ($BtnConfirmRestore) {
                                 $keepCurrentKey = $false
                             }
                         } else {
-                            # Include core settings folders (Settings, Engine, etc.)
                             $keepCurrentKey = $true
                         }
                     }
@@ -647,14 +667,38 @@ if ($BtnConfirmRestore) {
                     }
                 }
 
+                if ($overrideSettings) {
+                    foreach ($mod in $selectedMods) {
+                        $modRegPath = "HKLM:\SOFTWARE\Windhawk\Engine\Mods\$mod"
+                        $modWritablePath = "HKLM:\SOFTWARE\Windhawk\Engine\ModsWritable\$mod"
+                        if (Test-Path -LiteralPath $modRegPath) { Remove-Item -LiteralPath $modRegPath -Recurse -Force -ErrorAction SilentlyContinue }
+                        if (Test-Path -LiteralPath $modWritablePath) { Remove-Item -LiteralPath $modWritablePath -Recurse -Force -ErrorAction SilentlyContinue }
+                    }
+                }
+
                 $filteredRegPath = Join-Path $restoreTempDir "filtered_restore.reg"
                 [System.IO.File]::WriteAllLines($filteredRegPath, $filteredLines, [System.Text.Encoding]::Unicode)
 
-                # Import the strictly filtered registry file
                 $regExe = "$env:WINDIR\System32\reg.exe"
                 $regProc = Start-Process -FilePath $regExe -ArgumentList "import `"$filteredRegPath`"" -WindowStyle Hidden -Wait -PassThru
                 if ($regProc.ExitCode -ne 0) {
                     throw "Registry import failed with exit code $($regProc.ExitCode)."
+                }
+
+                $nowUnix = [int][DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+                foreach ($mod in $selectedMods) {
+                    $modRegPath = "HKLM:\SOFTWARE\Windhawk\Engine\Mods\$mod"
+                    if (Test-Path -LiteralPath $modRegPath) {
+                        if ($existingModBinaries.ContainsKey($mod)) {
+                            $saved = $existingModBinaries[$mod]
+                            foreach ($propName in @("LibraryFileName", "Version", "Architecture", "Include", "Exclude")) {
+                                if ($null -ne $saved[$propName]) {
+                                    Set-ItemProperty -LiteralPath $modRegPath -Name $propName -Value $saved[$propName] -Type String -ErrorAction SilentlyContinue
+                                }
+                            }
+                        }
+                        Set-ItemProperty -LiteralPath $modRegPath -Name "SettingsChangeTime" -Value $nowUnix -Type DWord -ErrorAction SilentlyContinue
+                    }
                 }
             }
 
@@ -662,6 +706,8 @@ if ($BtnConfirmRestore) {
             if (-not (Test-Path "$whProgramData\Engine\Mods")) { New-Item -ItemType Directory -Path "$whProgramData\Engine\Mods" | Out-Null }
 
             foreach ($mod in $selectedMods) {
+                if ($existingModBinaries.ContainsKey($mod)) { continue }
+
                 # 2. Restore source codes
                 if (Test-Path "$restoreTempDir\ModsSource") {
                     Get-ChildItem -Path "$restoreTempDir\ModsSource" -ErrorAction SilentlyContinue | Where-Object {
